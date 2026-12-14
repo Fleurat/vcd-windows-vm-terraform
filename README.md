@@ -1,18 +1,54 @@
 # Windows Server VMs on VMware Cloud Director with Terraform
 
-Deploy batches of Windows Server VMs from a vApp template in VMware Cloud Director
-(VCD), in two steps:
+![Terraform](https://img.shields.io/badge/Terraform-%E2%89%A51.7-7B42BC?logo=terraform&logoColor=white)
+![VMware Cloud Director](https://img.shields.io/badge/VMware%20Cloud%20Director-vmware%2Fvcd-607078?logo=vmware&logoColor=white)
+![Windows Server](https://img.shields.io/badge/Windows%20Server-2022%20%7C%202025-0078D4?logo=windows&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-green)
 
-1. **Step 1: deploy.** Creates the VMs with their own CPU, RAM, disk sizes and static
-   IPs. VCD guest customization gives each VM a new SID and joins it to the org's
-   domain. A script inside Windows sets the IP and DNS, brings the data disks online
-   with fixed drive letters, grows the partitions, removes the floppy drive and shuts
-   the VM down when it's done.
-2. **Step 2: finish.** Once the VMs are off: turns guest customization off, clears the
-   stored script from VCD and sets the guest OS type to Windows Server 2025.
+Deploy batches of Windows Server VMs on VMware Cloud Director (VCD) from one short VM
+list: each VM gets its own size, static IP, domain join and data drive letters, then is
+finalized automatically. Built as a safe, repeatable two-step workflow that can never
+touch VMs from earlier batches.
 
-After each step Terraform forgets the VMs (`terraform state rm`). A later run can only
-create new VMs and can never change or delete ones you deployed before.
+> Companion project for Proxmox VE:
+> [proxmox-windows-vm-terraform](https://github.com/Fleurat/proxmox-windows-vm-terraform)
+
+## Highlights
+
+- **One VM list for everything.** VMs are grouped by size; changing one line resizes a
+  whole group. The same file feeds both steps.
+- **Validated before anything is created.** Plans stop on names longer than 15
+  characters, invalid IPs, duplicate names or IPs, and too many disk sizes.
+- **Hands-off Windows setup.** VCD guest customization (new SID, domain join) plus a
+  script inside Windows: static IP and DNS, data disks online with fixed drive letters,
+  partitions grown to fill resized disks, floppy drive removed, automatic shutdown.
+- **Clean finish.** Step 2 turns customization off, clears the stored script from VCD
+  and corrects the guest OS type to Windows Server 2025.
+- **Safe by design.** `prevent_destroy`, a powered-off check, `ignore_changes` on
+  everything step 2 doesn't own, and `terraform state rm` after each run.
+- **No secrets in the repo.** The password comes from an environment variable.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[vms.auto.tfvars<br/>VM groups, names, IPs] --> B
+    subgraph B[Step 1: deploy]
+        B1[VM from vApp template] --> B2[CPU, RAM, disk sizes]
+        B2 --> B3[Guest customization:<br/>new SID, domain join]
+    end
+    B --> C[Script inside Windows:<br/>IP, DNS, disks, drive letters]
+    C --> D[VMs shut down<br/>after 5 minutes]
+    D --> E
+    subgraph E[Step 2: finish]
+        E1[Import VMs] --> E2[Customization off,<br/>script cleared]
+        E2 --> E3[OS type: Server 2025]
+    end
+    A --> E
+```
+
+After each step, `terraform state rm` makes Terraform forget the VMs. A later run can
+only create new VMs; it can never change or delete ones deployed before.
 
 ## Requirements
 
@@ -23,12 +59,12 @@ create new VMs and can never change or delete ones you deployed before.
   units 0 and 1
 - Domain join settings configured on the VCD organization (used by `join_org_domain`)
 
-## Layout
+## Project structure
 
 ```
 step1-deploy-vms/
   step1.tf                 provider, template lookup and the VM resource (with the Windows script)
-  variables.tf             variable definitions and checks on the VM list
+  variables.tf             variables and validation rules for the VM list
   terraform.tfvars         catalog, template, network, default sizes, drive letters
   connection.auto.tfvars   VCD URL, org, VDC and user (shared with step 2)
   vms.auto.tfvars          the VM list (shared with step 2)
@@ -41,31 +77,41 @@ step2-guestos-win2025/
   vms.auto.tfvars          link to step 1's file
 ```
 
-The two `*.auto.tfvars` files in step 2 are symbolic links, so the VM list and the
-connection are kept in one place. On Windows, clone with `git clone -c core.symlinks=true`
-(and Developer Mode on), or copy the two files into step 2.
+The two `*.auto.tfvars` links in step 2 keep the VM list and connection in one place.
+On Windows, clone with `git clone -c core.symlinks=true` (with Developer Mode on), or
+copy the two files into step 2.
 
-## Setup
+## Quick start
 
-1. Fill in your values (all values in the repo are examples):
+1. Fill in your values (everything in the repo is an example):
    - `step1-deploy-vms/connection.auto.tfvars`: VCD URL, org, VDC and user
    - `step1-deploy-vms/terraform.tfvars`: catalog, template, network, gateway, DNS
    - `step1-deploy-vms/vms.auto.tfvars`: the VMs to create
-2. Set the password in your shell. It is never stored in a file:
+2. Set the password in your shell (it is never stored in a file):
    ```bash
-   export TF_VAR_vcd_password='your-password'
+   export TF_VAR_vcd_password='...'
    ```
-3. Initialize both folders:
+3. Deploy (one VM at a time):
    ```bash
-   cd step1-deploy-vms && terraform init && cd ..
-   cd step2-guestos-win2025 && terraform init && cd ..
+   cd step1-deploy-vms
+   terraform init
+   terraform plan
+   terraform apply -parallelism=1 -auto-approve && terraform state rm 'vcd_vm.step1'
    ```
+   Each VM shuts itself down 5 minutes after Windows customization finishes.
+4. When every VM is powered off, finish:
+   ```bash
+   cd ../step2-guestos-win2025
+   terraform init
+   terraform apply -auto-approve && terraform state rm 'vcd_vm.step2'
+   ```
+   If a VM is still on, step 2 stops before changing anything; wait and run it again.
+   Set `power_on = true` in step 2's `terraform.tfvars` to start the VMs afterwards.
+
+For the next batch, replace the VMs in `vms.auto.tfvars` with new ones. VMs already
+deployed must be removed from the list, or step 1 will try to create them again.
 
 ## The VM list
-
-VMs are grouped. Every VM in a group gets the group's size, so one line changes them
-all. `cpus`, `memory_gb` and `disks_gb` are optional; leave them out to use the defaults
-from `terraform.tfvars` and the template's disk sizes.
 
 ```hcl
 vm_groups = {
@@ -81,34 +127,8 @@ vm_groups = {
 }
 ```
 
-A plan stops before creating anything if a name is longer than 15 characters, an IP
-is invalid, two VMs share a name or an IP, or a group lists more than 3 disk sizes.
-
-## Run
-
-**Step 1:** create the VMs, one at a time:
-
-```bash
-cd step1-deploy-vms
-terraform plan
-terraform apply -parallelism=1 -auto-approve && terraform state rm 'vcd_vm.step1'
-```
-
-Each VM shuts itself down 5 minutes after Windows customization finishes.
-
-**Step 2:** when every VM is powered off:
-
-```bash
-cd ../step2-guestos-win2025
-terraform plan
-terraform apply -auto-approve && terraform state rm 'vcd_vm.step2'
-```
-
-If a VM is still on, step 2 stops before changing anything; wait and run it again.
-Set `power_on = true` in step 2's `terraform.tfvars` to start the VMs afterwards.
-
-**Next batch:** replace the VMs in `vms.auto.tfvars` with the new ones. VMs you
-already deployed must be removed from the list, or step 1 will try to create them again.
+`cpus`, `memory_gb` and `disks_gb` are optional; leave them out to use the defaults from
+`terraform.tfvars` and the template's disk sizes.
 
 ## What the Windows script does
 
@@ -124,13 +144,17 @@ The script in `step1.tf` runs once inside each VM, after VCD customization
 | Remove the floppy drive | `Disable-PnpDevice`, `sc config flpydisk` |
 | Shut down after 5 minutes | `shutdown /s /t 300` |
 
-## Safety
+## Design decisions
 
-- `prevent_destroy` on both VM resources: any plan that would delete or replace a VM fails.
-- `terraform state rm` after each run: Terraform never keeps VMs it could change later.
-- Step 2 only changes customization, the stored script, the OS type and power state;
-  everything else is listed in `ignore_changes`.
-- Step 2 refuses VMs that are still powered on, instead of forcing them off.
+| Decision | Why |
+|---|---|
+| Two steps instead of one | Changing the guest OS type needs the VM off, and customization must stay on until Windows setup has finished. |
+| `terraform state rm` after each run | Deployed servers are long-lived. Forgetting them means no later plan can ever modify or destroy them. |
+| Step 2 uses `import` blocks | Existing VMs are adopted without hand-written import commands, and only for the duration of one run. |
+| `ignore_changes` on most attributes | Step 2 owns only customization, the stored script, OS type and power state; everything else stays exactly as deployed. |
+| Precondition: VM must be off | Step 2 refuses running VMs instead of letting the provider force a hard power-off. |
+| Script cleared with a single space | The provider treats an empty value as "not set" and would keep the old script. |
+| `-parallelism=1` | VMs are created one at a time, which keeps load on the template and storage predictable. |
 
 ## Guest OS type IDs
 
@@ -139,3 +163,7 @@ The script in `step1.tf` runs once inside each VM, after VCD customization
 | `windows2022srvNext_64Guest` | 2025 (default) |
 | `windows2019srvNext_64Guest` | 2022 |
 | `windows2019srv_64Guest` | 2019 |
+
+## License
+
+[MIT](LICENSE)
