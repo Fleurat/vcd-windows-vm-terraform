@@ -1,0 +1,6 @@
+# Default: LF line endings
+* text=auto eol=lf
+
+# step1.tf holds the Windows batch script that runs inside the VMs; keep it CRLF
+# so the script reaches Windows with Windows line endings
+step1-deploy-vms/step1.tf text eol=crlf
